@@ -115,6 +115,7 @@
         <button class="btn" style="margin:0;flex:0 0 90px" onclick="doSearch()">查詢</button>
       </div>
       <button class="btn ghost" onclick="newWithoutOrder()">＋ 沒有訂單編號，直接新增任務</button>
+      <button class="btn ghost" onclick="openReject()">📦 拒收退回（只記錄訂單編號）</button>
     </div>
     <div id="results"></div>
     <div class="card">
@@ -191,6 +192,21 @@
     </div>
   </section>
 
+  <!-- 拒收退回 -->
+  <section id="v-reject" class="hidden">
+    <div class="card">
+      <h2>拒收退回</h2>
+      <p class="muted">送出後會在「已拆拒收退回訂單編號留言(各平台)」任務留言訂單編號，不會新增任務。</p>
+      <button class="btn big" onclick="startScan('rjOrder')">📷 掃描訂單條碼</button>
+      <label>訂單編號</label>
+      <input id="rjOrder" autocomplete="off" autocapitalize="characters" placeholder="掃描或手動輸入"
+             onkeydown="if(event.key==='Enter')submitReject()">
+      <button class="btn" onclick="submitReject()">送出記錄</button>
+      <div id="rjList"></div>
+      <button class="btn ghost" onclick="show('home')">返回</button>
+    </div>
+  </section>
+
   <!-- 完成 -->
   <section id="v-done" class="hidden">
     <div class="card done">
@@ -260,7 +276,7 @@ function ls(k, v) {
 }
 const $ = id => document.getElementById(id);
 function show(v) {
-  ['setup','home','confirm','create','done'].forEach(x => $('v-' + x).classList.toggle('hidden', x !== v));
+  ['setup','home','confirm','create','reject','done'].forEach(x => $('v-' + x).classList.toggle('hidden', x !== v));
   window.scrollTo(0, 0);
   if (v === 'setup') { $('pass').value = S.pass; $('who').value = S.who; }
   if (v === 'home') loadHome();
@@ -782,6 +798,33 @@ $('pSearch').addEventListener('input', () => {
     ? hits.map((r, i) => `<div class="pr" onclick="openPick(_hits[${i}][0], _hits[${i}][1])">${esc(r[1])}<br><small>${esc(r[0])}</small></div>`).join('')
     : '<p class="muted">找不到符合的商品</p>';
 });
+
+/* ---------- 拒收退回 ---------- */
+S.rejected = [];   // 這次打開頁面後已記錄的訂單編號
+function openReject() {
+  $('rjOrder').value = '';
+  renderRejected();
+  show('reject');
+}
+function renderRejected() {
+  $('rjList').innerHTML = S.rejected.length
+    ? '<label>這次已記錄</label>' + S.rejected.map(o => `<div class="item"><b>${esc(o)}</b></div>`).join('')
+    : '';
+}
+async function submitReject() {
+  const order = $('rjOrder').value.trim();
+  if (order.length < 2) return toast('請掃描或輸入訂單編號');
+  if (S.rejected.includes(order) && !confirm('「' + order + '」剛剛已經記錄過了，還要再記一次嗎？')) return;
+  busy(true, '寫入 Asana 中…');
+  try {
+    await call('addRejected', order, S.who);
+    S.rejected.unshift(order);
+    $('rjOrder').value = '';
+    renderRejected();
+    toast('已記錄：' + order);
+  } catch (e) { toast(e.message || e, 5000); }
+  busy(false);
+}
 
 /* ---------- 完成 ---------- */
 function done(msg, sub, url) {
