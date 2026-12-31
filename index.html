@@ -512,7 +512,7 @@ async function ocrPhoto(f) {
     const cv = document.createElement('canvas');
     cv.width = bmp.width; cv.height = bmp.height;
     const found = [];
-    for (let i = 0; i < CLEAN.length; i++) {   // 三種濃淡都讀一次再合併
+    for (let i = 0; i < CLEAN.length && !found.some(x => x.type !== 'other'); i++) {   // 讀不到就換一種濃淡再讀
       cv.getContext('2d').drawImage(bmp, 0, 0);
       (await readNumbers(cv, true, i)).forEach(x => { if (ocrWanted(x.type) && !found.some(o => o.v === x.v)) found.push(x); });
     }
@@ -583,16 +583,91 @@ function cleanImage(src, r, k) {
   cx.putImageData(img, 0, 0);   // 直接寫回原畫布：每次新建畫布會把 iPhone 的記憶體用滿，之後就讀不到
   return src;
 }
+// 只留下「像一排英數字」的那幾行，重新排成一張乾淨小圖再辨識。
+// 沒有這步，旁邊的中文、條碼、紙箱紋路會讓手機算太久而讀不到。
+const lineCv = document.createElement('canvas'), stackCv = document.createElement('canvas');
+function keepNumberLines(cv, maxLines, center) {
+  const w = cv.width, h = cv.height;
+  const d = cv.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
+  const lab = new Int32Array(w * h), stack = new Int32Array(w * h), comps = [null];
+  // 1. 找出每一塊相連的黑色（大致等於一個字）
+  for (let i = 0; i < lab.length; i++) {
+    if (lab[i] || d[i * 4]) continue;
+    const id = comps.length, c = { id: id, x0: w, y0: h, x1: 0, y1: 0, n: 0 };
+    let sp = 0; stack[sp++] = i; lab[i] = id;
+    while (sp) {
+      const p = stack[--sp], x = p % w, y = (p - x) / w;
+      c.n++; if (x < c.x0) c.x0 = x; if (x > c.x1) c.x1 = x; if (y < c.y0) c.y0 = y; if (y > c.y1) c.y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+        const q = ny * w + nx;
+        if (!lab[q] && !d[q * 4]) { lab[q] = id; stack[sp++] = q; }
+      }
+    }
+    c.w = c.x1 - c.x0 + 1; c.h = c.y1 - c.y0 + 1; comps.push(c);
+  }
+  // 2. 大小像字的，把高度相同、排在同一條線上的串成一行
+  const minH = Math.max(12, w / 110);
+  const chars = comps.filter(c => c && c.h >= minH && c.h <= h * 0.45 && c.w <= c.h * 3 && c.n >= c.w * c.h * 0.12).sort((a, b) => a.x0 - b.x0);
+  const lines = [];
+  chars.forEach(c => {
+    let best = null, gap = 1e9;
+    lines.forEach(l => {
+      const p = l[l.length - 1], g = c.x0 - p.x1;
+      if (g < gap && g > -p.h * 0.3 && g < p.h * 1.6 && c.h > p.h * 0.72 && c.h < p.h * 1.38 &&
+          Math.abs(c.y1 - p.y1) < p.h * 0.22) { best = l; gap = g; }
+    });
+    if (best) best.push(c); else lines.push([c]);
+  });
+  // 3. 英數字高度一致、底部對齊、不會太細（條碼）；用這個排序，取最像的幾行
+  const med = a => a.slice().sort((x, y) => x - y)[a.length >> 1];
+  const good = lines.map(l => {
+    const mh = med(l.map(c => c.h)), len = l[l.length - 1].x1 - l[0].x0;
+    const even = l.filter(c => Math.abs(c.h - mh) <= Math.max(2, mh * 0.12)).length;
+    const ratio = med(l.map(c => c.w / c.h));
+    // 英數字偏窄（寬約為高的 0.6～0.8），中文字接近正方形；掃描時越靠近綠框中間越優先
+    const narrow = ratio <= 0.82 ? 1 : 0.15;
+    const mid = center ? 1 - 0.7 * Math.abs((med(l.map(c => c.y0 + c.y1)) / 2) / (h / 2) - 1) : 1;
+    return { l: l, mh: mh, len: len, thin: ratio < 0.25, score: Math.min(16, even) * even / l.length * narrow * mid };
+  }).filter(g => g.l.length >= 6 && g.len >= g.mh * 4.5 && !g.thin)
+    .sort((a, b) => b.score - a.score).slice(0, maxLines);
+  if (!good.length) return null;
+  // 4. 每行縮成同樣高度，排成一張圖
+  const H = 44, pad = 26, rowH = H * 1.5 + pad;
+  stackCv.width = Math.ceil(Math.max(...good.map(g => g.len * H / g.mh))) + pad * 3;
+  stackCv.height = Math.ceil(rowH * good.length + pad);
+  const sx = stackCv.getContext('2d'); sx.fillStyle = '#fff'; sx.fillRect(0, 0, stackCv.width, stackCv.height);
+  good.sort((a, b) => a.l[0].y0 - b.l[0].y0).forEach((g, i) => {
+    const x0 = g.l[0].x0, x1 = g.l[g.l.length - 1].x1, y0 = Math.min(...g.l.map(c => c.y0)), y1 = Math.max(...g.l.map(c => c.y1));
+    const lw = x1 - x0 + 1, lh = y1 - y0 + 1, use = new Set(g.l.map(c => c.id));
+    // 連字號、斷開的筆畫也要留
+    comps.forEach(c => { if (c && c.x0 >= x0 && c.x1 <= x1 && c.y0 >= y0 && c.y1 <= y1 && Math.max(c.w, c.h) >= g.mh * 0.22) use.add(c.id); });
+    lineCv.width = lw; lineCv.height = lh;
+    const lx = lineCv.getContext('2d'), im = lx.createImageData(lw, lh);
+    for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) {
+      const v = use.has(lab[(y + y0) * w + x + x0]) ? 0 : 255, k = (y * lw + x) * 4;
+      im.data[k] = im.data[k + 1] = im.data[k + 2] = v; im.data[k + 3] = 255;
+    }
+    lx.putImageData(im, 0, 0);
+    const s = H / g.mh;
+    sx.imageSmoothingQuality = 'high';
+    sx.drawImage(lineCv, pad, pad + i * rowH, lw * s, lh * s);
+  });
+  return stackCv;
+}
 const CLEAN = [[1, 0.82], [1, 0.9], [2, 0.88]];   // 輪流用不同濃淡，字淡或字糊時比較有機會讀到
 let ocrRaw = '';
 async function readNumbers(cv, wholePhoto, round) {
   const w = await getOcr();
-  await w.setParameters({ tessedit_pageseg_mode: wholePhoto || round % 2 ? '11' : '6' });
+  await w.setParameters({ tessedit_pageseg_mode: '6' });
   const c = CLEAN[(round || 0) % CLEAN.length];
+  const lines = keepNumberLines(cleanImage(cv, c[0], c[1]), wholePhoto ? 10 : 3, !wholePhoto);
+  if (!lines) { ocrRaw = ''; return []; }
   let timer;
   const r = await Promise.race([
-    w.recognize(cleanImage(cv, c[0], c[1])),
-    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), wholePhoto ? 30000 : 10000); })
+    w.recognize(lines),
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('timeout')), wholePhoto ? 30000 : 15000); })
   ]).catch(e => { ocrReady = null; try { w.terminate(); } catch (x) {} throw e; });   // 引擎卡住就重開
   clearTimeout(timer);
   ocrRaw = r.data.text.replace(/\s+/g, ' ').trim();
