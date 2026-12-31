@@ -61,6 +61,12 @@
   #scanTip { color:#fff; text-align:center; padding:12px; font-size:15px; }
   #scanBox .bar { padding:16px; display:flex; gap:8px; background:#000; }
   #scanBox .bar button { flex:1; }
+  #scanBox.ocr #frame { top:42%; height:16%; }
+  #scanBox.ocr #frame::after { display:none; }
+  #ocrPanel { background:#000; color:#fff; padding:12px 16px 0; text-align:center; font-size:15px; }
+  #ocrHits button { display:block; width:100%; margin-top:8px; padding:12px; border:0; border-radius:12px; background:#fff; color:#222;
+                    font-size:22px; font-weight:700; letter-spacing:1px; word-break:break-all; }
+  #ocrHits small { display:block; font-size:12px; font-weight:400; color:#888; letter-spacing:0; }
   #toast { position:fixed; left:16px; right:16px; bottom:24px; background:#222; color:#fff; padding:14px; border-radius:12px;
            text-align:center; z-index:30; }
   #busy { position:fixed; inset:0; background:rgba(255,255,255,.75); z-index:25; display:flex; align-items:center; justify-content:center;
@@ -75,8 +81,8 @@
         padding:16px 4px; font-size:18px; font-weight:600; color:#222; word-break:break-all; }
   .nm:last-child { border-bottom:0; }
   .nm:active { background:var(--c2); }
-  #pick { position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:22; display:flex; align-items:flex-end; }
-  #pick .sheet { background:#fff; width:100%; border-radius:18px 18px 0 0; padding:20px 16px 28px; max-height:90vh; overflow:auto; }
+  #pick, #ocrPick { position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:22; display:flex; align-items:flex-end; }
+  #pick .sheet, #ocrPick .sheet { background:#fff; width:100%; border-radius:18px 18px 0 0; padding:20px 16px 28px; max-height:90vh; overflow:auto; }
   .qty { display:flex; gap:8px; align-items:center; }
   .qty button { width:64px; height:56px; font-size:28px; border-radius:12px; border:2px solid var(--c); background:#fff; color:var(--c); }
   .qty input { text-align:center; font-size:24px; font-weight:700; }
@@ -111,6 +117,7 @@
   <section id="v-home" class="hidden">
     <div class="card">
       <button class="btn big" onclick="startScan()">📷 掃描訂單條碼</button>
+      <button class="btn ghost" onclick="startScan(null, true)">🔤 沒有條碼？掃描電話／訂單編號</button>
       <label>或輸入 訂單編號／物流單號／電話／姓名</label>
       <div class="row">
         <input id="orderInput" autocomplete="off" placeholder="例：W343…、0912…、王小明"
@@ -182,7 +189,10 @@
       <label>姓名</label>
       <input id="dName">
       <label>電話</label>
-      <input id="dTel" type="tel" inputmode="tel">
+      <div class="row">
+        <input id="dTel" type="tel" inputmode="tel">
+        <button class="btn ghost" style="margin:0;flex:0 0 76px;padding:10px" onclick="startScan('dTel', true)">🔤 掃</button>
+      </div>
       <label>特別備註</label>
       <textarea id="nNote" placeholder="例：已拆封使用" style="min-height:60px"></textarea>
       <label>描述預覽</label>
@@ -201,6 +211,7 @@
       <h2>拒收退回</h2>
       <p class="muted">送出後會在「已拆拒收退回訂單編號留言(各平台)」任務留言訂單編號，不會新增任務。</p>
       <button class="btn big" onclick="startScan('rjOrder')">📷 掃描訂單條碼</button>
+      <button class="btn ghost" onclick="startScan('rjOrder', true)">🔤 沒有條碼？掃描訂單編號</button>
       <label>訂單編號</label>
       <input id="rjOrder" autocomplete="off" autocapitalize="characters" placeholder="掃描或手動輸入"
              onkeydown="if(event.key==='Enter')submitReject()">
@@ -234,6 +245,11 @@
       <button id="torchBtn" class="hidden" onclick="toggleTorch()">🔦 閃光燈</button>
     </div>
   </div>
+  <div id="ocrPanel">
+    <div id="ocrTip" class="hidden"></div>
+    <div id="ocrHits"></div>
+    <button id="modeBtn" class="btn ghost" onclick="startScan(scanTarget, !ocrMode)"></button>
+  </div>
   <div class="bar">
     <button class="btn ghost" style="margin:0" onclick="scanByPhoto()">改用拍照辨識</button>
     <button class="btn" style="margin:0;background:#555" onclick="stopScan()">取消</button>
@@ -256,6 +272,13 @@
     <button class="btn" onclick="pkAdd()">加入退貨品項</button>
     <button class="btn ghost" onclick="pkAdd(true)">加入並繼續掃下一個</button>
     <button class="btn ghost" style="border-color:#bbb;color:#666" onclick="$('pick').classList.add('hidden')">取消</button>
+  </div>
+</div>
+<div id="ocrPick" class="hidden">
+  <div class="sheet">
+    <h2>點選正確的號碼</h2>
+    <div id="ocrPickList"></div>
+    <button class="btn ghost" onclick="$('ocrPick').classList.add('hidden')">取消</button>
   </div>
 </div>
 <input id="photoInput" type="file" accept="image/*" capture="environment" class="hidden">
@@ -367,16 +390,28 @@ let scanTarget = null;   // null = 查詢訂單；否則填入指定欄位
 let stream = null, scanning = false, track = null, zoomOn = false, torchOn = false;
 const cropCv = document.createElement('canvas');
 
-async function startScan(target) {
+let ocrMode = false, scanSeq = 0;   // scanSeq：關閉或切換後，舊的辨識結果一律作廢
+async function startScan(target, ocr) {
+  stopScan();
+  const seq = scanSeq;
   scanTarget = typeof target === 'string' ? target : null;
+  ocrMode = !!ocr; ocrVotes = {};
+  $('scanBox').classList.toggle('ocr', ocrMode);
+  $('ocrHits').innerHTML = '';
+  $('ocrTip').textContent = '準備辨識中…（第一次使用要下載，請稍等）';
+  $('ocrTip').classList.toggle('hidden', !ocrMode);
+  $('modeBtn').textContent = ocrMode ? '📷 改掃條碼' : '🔤 沒有條碼，改掃號碼';
+  $('modeBtn').classList.toggle('hidden', scanTarget === 'product' || scanTarget === 'dTel');
   $('scanBox').classList.remove('hidden');
   $('scanTip').textContent = '相機啟動中…';
   try {
-    const det = await getDetector();
-    stream = await navigator.mediaDevices.getUserMedia({
+    const det = ocrMode ? null : await getDetector();
+    const st = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
     });
+    if (seq !== scanSeq) { st.getTracks().forEach(t => t.stop()); return; }
+    stream = st;
     const v = $('video');
     v.srcObject = stream;
     await v.play();
@@ -390,18 +425,20 @@ async function startScan(target) {
     } catch (e) {}
     $('zoomBtn').classList.toggle('hidden', !caps.zoom);
     $('torchBtn').classList.toggle('hidden', !caps.torch);
-    $('scanTip').textContent = '條碼橫放在框內，距離約 10～15 公分';
+    if (seq !== scanSeq) return;
+    $('scanTip').textContent = ocrMode ? '' : '條碼橫放在框內，距離約 10～15 公分';
     scanning = true;
-    scanLoop(det);
+    if (ocrMode) ocrLoop(seq); else scanLoop(det, seq);
   } catch (e) {
+    if (seq !== scanSeq) return;
     stopScan();
     toast('無法開啟相機，改用拍照辨識');
     scanByPhoto();
   }
 }
 
-async function scanLoop(det) {
-  if (!scanning) return;
+async function scanLoop(det, seq) {
+  if (!scanning || seq !== scanSeq) return;
   const v = $('video');
   try {
     if (v.readyState >= 2 && v.videoWidth) {
@@ -411,6 +448,7 @@ async function scanLoop(det) {
       cropCv.width = cw; cropCv.height = ch;
       cropCv.getContext('2d').drawImage(v, (vw - cw) / 2, (vh - ch) / 2, cw, ch, 0, 0, cw, ch);
       const codes = await det.detect(cropCv);
+      if (seq !== scanSeq) return;
       if (codes.length && codes[0].rawValue) {
         const text = codes[0].rawValue;
         stopScan();
@@ -419,7 +457,7 @@ async function scanLoop(det) {
       }
     }
   } catch (e) {}
-  setTimeout(() => scanLoop(det), 60);
+  setTimeout(() => scanLoop(det, seq), 60);
 }
 
 async function toggleZoom() {
@@ -436,7 +474,7 @@ async function toggleTorch() {
 }
 
 function stopScan() {
-  scanning = false;
+  scanning = false; scanSeq++;
   $('scanBox').classList.add('hidden');
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; track = null; }
   $('video').srcObject = null;
@@ -449,6 +487,7 @@ function scanByPhoto() {
 }
 $('barcodePhoto').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
+  if (ocrMode) return ocrPhoto(f);
   busy(true, '辨識條碼中…');
   try {
     const det = await getDetector();
@@ -463,6 +502,22 @@ $('barcodePhoto').addEventListener('change', async e => {
     toast('辨識不到條碼，請靠近一點、對準再拍一次，或手動輸入', 4000);
   }
 });
+// 拍照讀號碼：把讀到的號碼列出來點選
+async function ocrPhoto(f) {
+  busy(true, '辨識號碼中…');
+  try {
+    const bmp = await createImageBitmap(await shrink(f, 2200, 'blob'));
+    const cv = document.createElement('canvas');
+    cv.width = bmp.width; cv.height = bmp.height;
+    cv.getContext('2d').drawImage(bmp, 0, 0);
+    const found = (await readNumbers(cv, true)).filter(x => ocrWanted(x.type));
+    busy(false);
+    if (!found.length) return toast('讀不到號碼，請靠近一點、拍正再試一次，或手動輸入', 4000);
+    $('ocrPickList').innerHTML = found.slice(0, 8).map(x =>
+      `<div class="pr" style="font-size:20px;font-weight:700" onclick="$('ocrPick').classList.add('hidden');gotCode('${x.v}')"><small style="font-weight:400">${OCR_LABEL[x.type]}</small><br>${x.v}</div>`).join('');
+    $('ocrPick').classList.remove('hidden');
+  } catch (e) { busy(false); toast('辨識失敗，請檢查網路後再試一次', 4000); }
+}
 function gotCode(text) {
   if (navigator.vibrate) navigator.vibrate(80);
   if (scanTarget === 'product') { scanTarget = null; openPick(String(text).trim()); return; }
@@ -474,6 +529,146 @@ function gotCode(text) {
   }
   $('orderInput').value = String(text).trim();
   doSearch();
+}
+
+/* ---------- 讀號碼（沒有條碼時，用相機讀印刷的電話／訂單編號） ---------- */
+// 辨識在手機裡進行，照片不會傳出去。第一次使用才下載辨識引擎（約 7MB），之後會留在手機。
+const OCR_JS = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+let ocrReady = null;
+function getOcr() {
+  if (!ocrReady) {
+    ocrReady = (async () => {
+      if (!window.Tesseract) await new Promise((res, rej) => {
+        const s = document.createElement('script');
+        s.src = OCR_JS; s.onload = res; s.onerror = () => rej(new Error('辨識引擎下載失敗'));
+        document.head.appendChild(s);
+      });
+      const w = await Tesseract.createWorker('eng');
+      await w.setParameters({ tessedit_char_whitelist: '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-:' });
+      return w;
+    })();
+    ocrReady.catch(() => { ocrReady = null; });
+  }
+  return ocrReady;
+}
+// 整理成乾淨的黑白影像：去雜點，並依周圍亮度分黑白（陰影、反光、底色不均都比較不受影響）
+function cleanImage(src) {
+  const w = src.width, h = src.height, cx = src.getContext('2d', { willReadFrequently: true });
+  const img = cx.getImageData(0, 0, w, h), d = img.data, W = w + 1;
+  const integral = g => {
+    const s = new Float64Array(W * (h + 1));
+    for (let y = 0; y < h; y++) for (let x = 0, row = 0; x < w; x++) {
+      row += g[y * w + x]; s[(y + 1) * W + x + 1] = s[y * W + x + 1] + row;
+    }
+    return s;
+  };
+  const mean = (s, x, y, r) => {
+    const x0 = Math.max(0, x - r), y0 = Math.max(0, y - r), x1 = Math.min(w, x + r + 1), y1 = Math.min(h, y + r + 1);
+    return (s[y1 * W + x1] - s[y0 * W + x1] - s[y1 * W + x0] + s[y0 * W + x0]) / ((x1 - x0) * (y1 - y0));
+  };
+  const g = new Float64Array(w * h);
+  for (let i = 0; i < g.length; i++) g[i] = d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11;
+  const s = integral(g), R = Math.round(Math.max(w, h) / 28);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const v = mean(s, x, y, 1) < mean(s, x, y, R) * 0.82 ? 0 : 255, i = (y * w + x) * 4;
+    d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+  }
+  const out = document.createElement('canvas'); out.width = w; out.height = h;
+  out.getContext('2d').putImageData(img, 0, 0);
+  return out;
+}
+async function readNumbers(cv, wholePhoto) {
+  const w = await getOcr();
+  await w.setParameters({ tessedit_pageseg_mode: wholePhoto ? '11' : '6' });
+  const r = await w.recognize(cleanImage(cv));
+  return pickNumbers(r.data.text);
+}
+
+// 固定是數字／英文的位置，把常認錯的字換回來（O↔0、I↔1…）
+const toNum = s => s.replace(/[OQD]/g, '0').replace(/[IL]/g, '1').replace(/Z/g, '2').replace(/S/g, '5').replace(/B/g, '8');
+const toAbc = s => s.replace(/0/g, 'O').replace(/1/g, 'I').replace(/2/g, 'Z').replace(/5/g, 'S').replace(/8/g, 'B');
+const N = '[0-9OQDILZSB]';
+const isYmd = s => /^2\d(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])/.test(s);   // 開頭是不是合理的年月日
+// 從辨識出來的文字挑出像電話、訂單編號、物流單號的號碼
+function pickNumbers(text) {
+  const out = [];
+  const add = (type, v) => { if (!out.some(o => o.v === v)) out.push({ type: type, v: v }); };
+  String(text || '').toUpperCase().split(/\n/).forEach(line => {
+    const flat = line.replace(/\s+/g, '');
+    let m;
+    // 官網 W131AB2612150001
+    // （英文後面 10 碼的開頭是年月日，用來排除讀錯；I 有時會被讀成兩個字，所以容許多一個）
+    for (const gap of ['', '[I1L]']) {
+      m = flat.match(new RegExp('W(' + N + '{3})([A-Z0-9]{2})' + gap + '(' + N + '{10})'));
+      if (m && isYmd(toNum(m[3]))) return add('order', 'W' + toNum(m[1]) + toAbc(m[2]) + toNum(m[3]));
+    }
+    // 直播 PA261215-00000001
+    if ((m = flat.match(new RegExp('PA(' + N + '{6})-(' + N + '{8})'))))
+      return add('order', 'PA' + toNum(m[1]) + '-' + toNum(m[2]));
+    // MOMO 14碼-3-3-3
+    if ((m = flat.match(/\d{14}-\d{3}-\d{3}-\d{3}/))) return add('order', m[0]);
+    // 手機
+    const tel = line.replace(/[\s-]+/g, '').replace(/^.*?8869(?=\d{8}(\D|$))/, '09');
+    // 前面的中文字有時會被讀成數字黏在一起，所以從尾端往前取 10 碼
+    if ((m = tel.match(/(^|\D)\d{0,3}?(09\d{8})(?!\d)/))) add('tel', m[2]);
+    line.split(/[\s:]+/).forEach(tk => {
+      tk = tk.replace(/^-+|-+$/g, '');
+      // 蝦皮：年月日 6 碼 + 8～9 碼英數
+      if (/^[A-Z0-9]{16,24}$/.test(tk) && isYmd(toNum(tk.slice(-14)))) tk = tk.slice(-14);   // 前面黏到中文字
+      if (/^[A-Z0-9]{14,15}$/.test(tk)) {
+        const d = toNum(tk.slice(0, 6));
+        if (isYmd(d) && /[A-Z]/.test(tk.slice(6))) return add('order', d + tk.slice(6));
+      }
+      const num = tk.replace(/-/g, '').replace(/^.*[A-Z](?=\d{8,15}$)/, '');
+      if (out.some(o => o.type === 'tel' && num.endsWith(o.v))) return;
+      if (/^0[2-8]\d{7,8}$/.test(num)) return add('tel', num);
+      if (/^\d{8,15}$/.test(num)) return add('ship', num);
+    });
+  });
+  return out;
+}
+const OCR_LABEL = { tel: '電話', order: '訂單編號', ship: '數字單號' };
+function ocrWanted(type) {
+  if (scanTarget === 'dTel') return type === 'tel';
+  if (scanTarget === 'dShip') return type !== 'order';
+  if (scanTarget === 'nOrder' || scanTarget === 'rjOrder') return type !== 'tel';
+  return true;
+}
+
+let ocrVotes = {};
+function showOcrHits(min) {
+  const hits = Object.values(ocrVotes).filter(h => h.n >= min && ocrWanted(h.type)).sort((a, b) => b.n - a.n).slice(0, 4);
+  $('ocrHits').innerHTML = hits.map(h =>
+    `<button onclick="pickOcr('${h.v}')"><small>${OCR_LABEL[h.type]}</small>${h.v}</button>`).join('');
+  return hits.length;
+}
+function pickOcr(v) { stopScan(); gotCode(v); }
+
+async function ocrLoop(seq) {
+  try { await getOcr(); } catch (e) {
+    if (seq === scanSeq) $('ocrTip').textContent = '辨識引擎下載失敗，請檢查網路後重新開啟';
+    return;
+  }
+  if (seq !== scanSeq) return;
+  $('ocrTip').textContent = '把號碼放進綠框，拿穩 1～2 秒';
+  const v = $('video'), cv = document.createElement('canvas');
+  while (seq === scanSeq) {
+    try {
+      if (v.readyState >= 2 && v.videoWidth) {
+        const cw = Math.round(v.videoWidth * 0.9), ch = Math.round(v.videoHeight * 0.16);
+        const s = Math.min(2, 1400 / cw);
+        cv.width = Math.round(cw * s); cv.height = Math.round(ch * s);
+        const cx = cv.getContext('2d');
+        cx.drawImage(v, (v.videoWidth - cw) / 2, (v.videoHeight - ch) / 2, cw, ch, 0, 0, cv.width, cv.height);
+        const found = await readNumbers(cv, false);
+        if (seq !== scanSeq) return;
+        found.forEach(f => { (ocrVotes[f.v] = ocrVotes[f.v] || { v: f.v, type: f.type, n: 0 }).n++; });
+        // 同一個號碼連續讀到 2 次以上才顯示，避免晃動時認錯
+        if (showOcrHits(2)) $('ocrTip').textContent = '核對號碼，點正確的那一個';
+      }
+    } catch (e) {}
+    await new Promise(r => setTimeout(r, 80));
+  }
 }
 
 /* ---------- 查詢 ---------- */
